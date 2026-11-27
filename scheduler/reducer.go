@@ -96,6 +96,17 @@ func intValue(value *int64, fallback int64) int64 {
 	return *value
 }
 
+func validatePriorityBlocks(s *State, ids []string) {
+	seen := make(map[string]bool, len(ids))
+	for _, id := range ids {
+		item, ok := s.Content.Get(id)
+		if !ok || item.Kind != "block" || seen[id] {
+			fail("Invalid priority blocks")
+		}
+		seen[id] = true
+	}
+}
+
 func reduce(s *State, event Event) {
 	switch event.Type {
 	case "start", "resume":
@@ -129,6 +140,12 @@ func reduce(s *State, event Event) {
 	case "cancel":
 		s.Intent = "cancel"
 	case "tick":
+	case "prioritize-blocks":
+		if event.BlockHashes == nil {
+			fail("Invalid priority blocks")
+		}
+		validatePriorityBlocks(s, event.BlockHashes)
+		s.PriorityBlocks = append([]string(nil), event.BlockHashes...)
 		// Wake-up only.
 	case "limits":
 		if event.MaxBlockPrice != nil {
@@ -185,7 +202,11 @@ func reduce(s *State, event Event) {
 		}
 	case "seller":
 		identity(event.SellerID)
-		ensureSeller(s, event.SellerID, false).Online = boolValue(event.Online)
+		seller := ensureSeller(s, event.SellerID, false)
+		seller.Online = boolValue(event.Online)
+		if event.SeatSessions != nil {
+			seller.SeatSessions = validateSeatSessions(s, *event.SeatSessions)
+		}
 	case "fees":
 		if event.Fees == nil {
 			fail("invalid fee contract")
@@ -221,6 +242,11 @@ func reduce(s *State, event Event) {
 		s.Pools[event.PoolID] = &Pool{ID: event.PoolID, SellerID: event.SellerID, SessionID: event.SessionID,
 			OpeningFee: "0", Fees: *event.Fees, Amount: event.Amount, Committed: event.Committed, Funding: "open", Scheduling: "idle",
 			OpeningObserved: true}
+	case "opening-sent":
+		pool := s.Pools[event.PoolID]
+		if pool == nil || pool.OpenCommandID != event.CommandID {
+			fail("Uncorrelated opening")
+		}
 	case "opened":
 		pool := s.Pools[event.PoolID]
 		if pool == nil || pool.OpenCommandID != event.CommandID {
@@ -375,6 +401,9 @@ func reduce(s *State, event Event) {
 		pool.RequestID = nil
 		for _, id := range event.Accepted {
 			s.Completed[id] = "purchased"
+			if id == s.SeedHash {
+				pool.SeedPurchased = true
+			}
 		}
 		seller := s.Sellers[pool.SellerID]
 		if len(event.Accepted) == 0 {

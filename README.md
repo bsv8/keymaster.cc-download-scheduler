@@ -4,7 +4,7 @@ TypeScript 文件采购策略器，唯一源码位于本仓 `src/`；钱包消�
 
 ## 构建与使用
 
-Node.js 22、TypeScript 5.9。本仓运行 `pnpm install && pnpm build`，或使用 TypeScript 编译器执行 `tsc -p tsconfig.json`，输出到 `dist/`；消费前先构建，包导出仅指向 `dist/`。本版本 npm 清单为 `keymaster-trade-scheduler@0.3.0`，npm 上传独立执行，是否已公开以 registry 为准。宿主使用已发布的精确版本，不使用本地 `file:` 或源码 alias 冒充发布依赖。Go 在仓库根目录运行 `go build ./...`，仅依赖标准库；Go 使用根标签 `v0.3.0` 发布，不使用 `go/v...`；导入 `github.com/bsv8/keymaster.cc-download-scheduler/scheduler`，构建不依赖 Node.js。
+Node.js 22、TypeScript 5.9。本仓运行 `pnpm install && pnpm build`，或使用 TypeScript 编译器执行 `tsc -p tsconfig.json`，输出到 `dist/`；消费前先构建，包导出仅指向 `dist/`。本版本 npm 清单为 `keymaster-trade-scheduler@0.4.0`，npm 上传独立执行，是否已公开以 registry 为准。宿主使用已发布的精确版本，不使用本地 `file:` 或源码 alias 冒充发布依赖。Go 在仓库根目录运行 `go build ./...`，仅依赖标准库；Go 使用根标签 `v0.4.0` 发布，不使用 `go/v...`；导入 `github.com/bsv8/keymaster.cc-download-scheduler/scheduler`，构建不依赖 Node.js。
 
 ```ts
 import { createDownloadScheduler, step, restoreTask } from 'keymaster-trade-scheduler';
@@ -38,7 +38,7 @@ const restored = restoreTask(JSON.parse(JSON.stringify(state)));
 
 TS `setDebugSink(sink)` / `debugEnabled()`，Go `SetDebugSink(sink)` / `DebugEnabled()`；默认关闭，由宿主在 dev 模式显式连接自己的日志出口。组件不读环境、时钟或磁盘，不依赖 BitFS；时间戳、序号和运行实例由宿主补充。事件统一为 `{component, event, details}`，component=`trade-scheduler`。
 
-每次 step 记录 `operation.start` 的输入事件与原状态，成功时 `operation.finish` 记录新状态、命令、view 和 nextWakeAt；`operation.rejected` 记录拒绝原因。状态包含报价/费用、卖家累计速度、席位、planned/pending/unresolved 请求、池容量/占用、资金、failure 和理由，可追踪为何不再新增工作、为何输出开池/购买/关闭命令。step 输出是候选决策，宿主原子落盘后才可称持久成功。
+每次 step 记录 `operation.start` 的输入事件与原状态，成功时 `operation.finish` 记录新状态、命令、view 和 nextWakeAt；`operation.rejected` 记录拒绝原因。`restoreTask` 另记录 `restore.start / finish / rejected`，恢复失败时保留快照及每个 request 对应的 pool requestId；`unknown` 事件记录 `reduce.unknown.before / after` 的池与请求归属。状态包含报价/费用、卖家累计速度、席位、planned/pending/unresolved 请求、池容量/占用、资金、failure 和理由，可追踪为何不再新增工作、为何输出开池/购买/关闭命令。step 输出是候选决策，宿主原子落盘后才可称持久成功。
 
 sink 异常不能改变决策，输入/输出经分离脱敏，不输出秘密、正文、原始交易或签名；二进制仅 byteLength。日志不是恢复事实或业务输入，关闭时不计算日志摘要。
 
@@ -71,10 +71,10 @@ sink 异常不能改变决策，输入/输出经分离脱敏，不输出秘密�
 从工程仓库运行：
 
 ```sh
-npm run parity:download-scheduler
-SCHEDULER_SEEDS=100 npm run parity:download-scheduler
+pnpm run parity:download-scheduler
+SCHEDULER_SEEDS=100 pnpm run parity:download-scheduler
 ```
 
-工程仓 `npm run parity:components` 是双组件源码交叉门禁，不代替发布版验收；发布依赖和源码候选分别报告。调度器交叉测试逐步比较完整状态、命令、视图、唤醒和完整错误文本，拒绝事件不得修改输入；还将双方快照交换后续跑，与原轨迹逐步比较，不只各自恢复自己的快照。
+工程仓 `pnpm run parity:components` 是双组件源码交叉门禁，不代替发布版验收；发布依赖和源码候选分别报告。调度器交叉测试逐步比较完整状态、命令、视图、唤醒和完整错误文本，拒绝事件不得修改输入；还将双方快照交换后续跑，与原轨迹逐步比较，不只各自恢复自己的快照。
 
 独立模型测试不等于真实钱包、协议和链上集成通过，也不是所有输入的穷尽证明。当前能力及执行层边界见工程仓库 `docs/download-scheduler/当前实现.md`。

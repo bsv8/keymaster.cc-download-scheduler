@@ -31,6 +31,8 @@ export interface Config {
   maxBlockPrice: Sats;
   /** 在席卖家数上限的基础名额。 */
   baseSeats: number;
+  /** Number of candidate seats per seller, default 1 for existing callers and snapshots. */
+  seatsPerSeller?: number;
   /** 浮动位：在席且没有速度档案的卖家不超过该数量。 */
   floatingSeats: number;
   /** 单次购买请求块数上限；不是池的累计购买上限。 */
@@ -44,6 +46,8 @@ export interface Slider {
 }
 export interface Seller {
   id: string; online: boolean; quote: Quote | null;
+  /** Available transport lanes, when the host requires one lane per seat. */
+  seatSessions?: Record<string, string>;
   /** 累计已验收交付的正文块字节（delivery.acceptedBlockBytes 求和）；有尝试无字节只累计时间。 */
   bytesTotal: number;
   /** 累计传输耗时（毫秒）：成功交付用交付墙钟，失败尝试按请求时长累计。 */
@@ -60,6 +64,8 @@ export interface Seller {
 /** 池资金状态；`problem` 表示结果未知或资金待清理，已移出任务调度，由宿主记录并事后处理。 */
 export type PoolFunding = "opening" | "open" | "closing" | "closed" | "failed" | "problem";
 export interface Pool {
+  seatIndex?: number;
+  seedPurchased?: true;
   id: string; sellerId: string; sessionId: string;
   /** 自动开池时的历史报价，仅供审计，不限制后续购买报价。 */
   quote?: Quote;
@@ -86,11 +92,13 @@ export interface State {
    * 一次查询没有可用报价时不循环重试；新可用报价或显式 resume 才允许下一次。 */
   quoteDiscovery?: { enabled: boolean; armed: boolean; requested: boolean; failed: boolean; pendingCommandId: string | null };
   price: Slider;
-  /** 当前持有席位的卖家；池关闭与重开之间保持，只在席位评审时变更。 */
+  /** 当前席位 ID；单席配置沿用卖家 ID。 */
   seats: string[];
   /** 文件结构；`null` 表示种子尚未知（等待 manifest 事件）。 */
   manifest: Manifest | null;
   content: Record<string, Content>;
+  /** Ordered playback blocks to prefer when assigning new work. */
+  priorityBlocks?: string[];
   completed: Record<string, "reused" | "purchased">;
   sellers: Record<string, Seller>; pools: Record<string, Pool>; requests: Record<string, Request>;
   spent: Sats; seenEvents: Record<string, true>;
@@ -101,13 +109,15 @@ export type Payload =
   | { type: "slider"; slider: "price"; value: string }
   | { type: "automatic"; slider: "price" }
   | { type: "manifest"; blockHashes: string[]; reusedBlockHashes?: string[] }
+  | { type: "prioritize-blocks"; blockHashes: string[] }
   | { type: "quote"; quote: Quote }
   | { type: "quote-source"; enabled: boolean }
   | { type: "quotes-requested" | "quotes-request-failed"; commandId: string }
-  | { type: "seller"; sellerId: string; online: boolean }
+  | { type: "seller"; sellerId: string; online: boolean; seatSessions?: Record<string, string> }
   | { type: "fees"; poolId: string; fees: Fees }
   /** 宿主验证后的既存池事实，不要求文件或开池报价。 */
   | { type: "pool-available"; poolId: string; sellerId: string; sessionId: string; amount: Sats; committed: Sats; fees: Fees }
+  | { type: "opening-sent"; poolId: string; commandId: string }
   | { type: "opened"; poolId: string; commandId: string }
   | { type: "open-failed"; poolId: string; commandId: string; released: boolean; insufficientFunds?: boolean }
   | { type: "unknown"; poolId: string; commandId: string }

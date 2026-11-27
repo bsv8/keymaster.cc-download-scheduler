@@ -69,6 +69,7 @@ func RestoreTask(snapshot State) (state State, err error) {
 	integer(s.Revision, 0)
 	integer(s.Sequence, 0)
 	identity(s.SeedHash)
+	validatePriorityBlocks(s, s.PriorityBlocks)
 	if s.Intent != "ready" && s.Intent != "run" && s.Intent != "pause" && s.Intent != "cancel" {
 		fail("Invalid snapshot intent")
 	}
@@ -96,7 +97,7 @@ func RestoreTask(snapshot State) (state State, err error) {
 	}
 	for _, id := range s.Seats {
 		identity(id)
-		if s.Sellers[id] == nil {
+		if s.Sellers[seatSeller(s, id)] == nil {
 			fail("Unknown seat seller")
 		}
 	}
@@ -128,6 +129,9 @@ func RestoreTask(snapshot State) (state State, err error) {
 		if seller.ID != id {
 			fail("Seller key mismatch")
 		}
+		if seller.SeatSessions != nil {
+			seller.SeatSessions = validateSeatSessions(s, *seller.SeatSessions)
+		}
 		if seller.Quote != nil {
 			validateQuote(*seller.Quote)
 			if seller.Quote.SellerID != id {
@@ -157,6 +161,9 @@ func RestoreTask(snapshot State) (state State, err error) {
 		}
 		sats(p.OpeningFee)
 		validateFees(p.Fees)
+		if p.SeatIndex < 0 || p.SeatIndex >= seatsPerSeller(s) {
+			fail("Invalid pool seat")
+		}
 		if s.Sellers[p.SellerID] == nil || (p.Quote != nil && p.Quote.SellerID != p.SellerID) {
 			fail("Missing pool seller")
 		}
@@ -246,7 +253,7 @@ func Step(previous State, event Event) (result Result, err error) {
 	if event.Type == "delivery" {
 		if r := previous.Requests[event.RequestID]; r != nil && r.State != "settled" {
 			if p := previous.Pools[r.PoolID]; p != nil {
-				reviewed = p.SellerID
+				reviewed = poolSeat(s, p)
 			}
 		}
 	}
@@ -347,17 +354,52 @@ func plan(s *State, reviewed string) []Command {
 	complete := s.Manifest != nil && len(pendingContent(s)) == 0
 	enabled := s.Intent == "run" && s.Failure == nil && !complete
 	awaiting := s.Manifest == nil && len(pendingContent(s)) == 0
-	qualified := []Quote{}
-	if enabled {
-		qualified = quotes
+	seedPoolID := ""
+	for _, p := range sortedPools(s) {
+		if p.SeedPurchased {
+			seedPoolID = p.ID
+			break
+		}
 	}
-	ids := map[string]bool{}
-	for _, q := range qualified {
-		ids[q.SellerID] = true
+	if seedPoolID == "" && s.Completed[s.SeedHash] == "purchased" {
+		var latest *Request
+		for _, r := range sortedRequests(s) {
+			if r.State == "settled" && slices.Contains(r.ContentIDs, s.SeedHash) &&
+				(latest == nil || r.StartedAt > latest.StartedAt || (r.StartedAt == latest.StartedAt && compareStrings(r.ID, latest.ID) > 0)) {
+				latest = r
+			}
+		}
+		if latest != nil {
+			seedPoolID = latest.PoolID
+		}
+	}
+	awaitingSeedClose := seedPoolID != "" && s.Pools[seedPoolID].Funding != "closed"
+	type seat struct {
+		quote     Quote
+		index     int64
+		sessionID string
+	}
+	seats := map[string]seat{}
+	ids := []string{}
+	if enabled {
+		for _, q := range quotes {
+			for index := int64(0); index < seatsPerSeller(s); index++ {
+				sessionID := q.SessionID
+				if sessions := s.Sellers[q.SellerID].SeatSessions; sessions != nil {
+					sessionID = (*sessions)[strconv.FormatInt(index, 10)]
+					if sessionID == "" {
+						continue
+					}
+				}
+				id := seatKey(s, q.SellerID, index)
+				seats[id] = seat{q, index, sessionID}
+				ids = append(ids, id)
+			}
+		}
 	}
 	desired := newOrderedSet()
 	for _, id := range s.Seats {
-		if awaiting || ids[id] {
+		if _, ok := seats[id]; awaiting || ok {
 			desired.add(id)
 		}
 	}
@@ -366,7 +408,7 @@ func plan(s *State, reviewed string) []Command {
 	sort.SliceStable(order, func(i, j int) bool { return bestSeatFirst(s)(order[i], order[j]) < 0 })
 	kept, unmeasured := int64(0), int64(0)
 	for _, id := range order {
-		measured := hasArchive(s, id)
+		measured := seatMeasured(s, id)
 		if kept >= seatCap(s) || (!measured && unmeasured >= unmeasuredCap(s)) {
 			desired.delete(id)
 			trimmed[id] = true
@@ -378,31 +420,31 @@ func plan(s *State, reviewed string) []Command {
 		}
 	}
 	if enabled && reviewed != "" {
-		reviewSeats(s, []string{reviewed}, desired, qualified)
+		reviewSeats(s, []string{reviewed}, desired, ids)
 	}
 	if enabled && !awaiting {
-		measured := []Quote{}
-		for _, q := range qualified {
-			if !desired.has(q.SellerID) && !trimmed[q.SellerID] && hasArchive(s, q.SellerID) {
-				measured = append(measured, q)
+		measured := []string{}
+		for _, id := range ids {
+			if !desired.has(id) && !trimmed[id] && seatMeasured(s, id) {
+				measured = append(measured, id)
 			}
 		}
-		sort.SliceStable(measured, func(i, j int) bool { return speedBefore(s, measured[i].SellerID, measured[j].SellerID) })
-		for _, q := range measured {
+		sort.SliceStable(measured, func(i, j int) bool { return speedBefore(s, measured[i], measured[j]) })
+		for _, id := range measured {
 			if int64(desired.len()) >= seatCap(s) {
 				break
 			}
-			desired.add(q.SellerID)
+			desired.add(id)
 		}
 		newcomers := []string{}
-		for _, q := range qualified {
-			if !desired.has(q.SellerID) && !trimmed[q.SellerID] && !hasArchive(s, q.SellerID) {
-				newcomers = append(newcomers, q.SellerID)
+		for _, id := range ids {
+			if !desired.has(id) && !trimmed[id] && !seatMeasured(s, id) {
+				newcomers = append(newcomers, id)
 			}
 		}
 		unmeasured = 0
 		for _, id := range desired.list() {
-			if !hasArchive(s, id) {
+			if !seatMeasured(s, id) {
 				unmeasured++
 			}
 		}
@@ -419,7 +461,9 @@ func plan(s *State, reviewed string) []Command {
 			continue
 		}
 		exit := ""
-		if !enabled {
+		if p.ID == seedPoolID {
+			exit = "seed-complete"
+		} else if !enabled {
 			if s.Failure != nil {
 				exit = s.Failure.Code
 			} else if complete {
@@ -427,7 +471,7 @@ func plan(s *State, reviewed string) []Command {
 			} else {
 				exit = s.Intent
 			}
-		} else if !awaiting && !desired.has(p.SellerID) {
+		} else if !awaiting && !desired.has(poolSeat(s, p)) {
 			exit = "strategy-change"
 		}
 		if exit == "" || (s.Intent == "ready" && s.Failure == nil && !complete) {
@@ -474,10 +518,20 @@ func plan(s *State, reviewed string) []Command {
 			}
 		}
 	}
+	priority := make(map[string]int, len(s.PriorityBlocks))
+	for index, id := range s.PriorityBlocks {
+		priority[id] = index
+	}
+	rank := func(id string) int {
+		if index, ok := priority[id]; ok {
+			return index
+		}
+		return len(priority)
+	}
 	measuredOrder := []string{}
 	remaining := []string{}
 	for _, id := range desired.list() {
-		if hasArchive(s, id) {
+		if seatMeasured(s, id) {
 			measuredOrder = append(measuredOrder, id)
 		} else {
 			remaining = append(remaining, id)
@@ -490,14 +544,14 @@ func plan(s *State, reviewed string) []Command {
 		remaining = removeID(remaining, id)
 		randomOrder = append(randomOrder, id)
 	}
-	if enabled && !awaiting {
+	if enabled && !awaiting && !awaitingSeedClose {
 		for _, id := range append(measuredOrder, randomOrder...) {
 			if s.Failure != nil {
 				break
 			}
 			var p *Pool
 			for _, candidate := range sortedPools(s) {
-				if candidate.SellerID == id && isLive(candidate) && candidate.Scheduling != "draining" && candidate.Scheduling != "retired" {
+				if poolSeat(s, candidate) == id && isLive(candidate) && candidate.Scheduling != "draining" && candidate.Scheduling != "retired" {
 					p = candidate
 					break
 				}
@@ -512,21 +566,19 @@ func plan(s *State, reviewed string) []Command {
 			if p != nil && p.Funding != "open" {
 				continue
 			}
-			var q *Quote
-			for index := range qualified {
-				if qualified[index].SellerID == id {
-					q = &qualified[index]
-					break
-				}
-			}
-			if q == nil {
+			selected, ok := seats[id]
+			if !ok {
 				continue
 			}
+			q := &selected.quote
 			items := []Content{}
 			for _, item := range availableContent(s, *q) {
 				if !claimed[item.ID] {
 					items = append(items, item)
 				}
+			}
+			if len(priority) > 0 {
+				sort.SliceStable(items, func(i, j int) bool { return rank(items[i].ID) < rank(items[j].ID) })
 			}
 			if len(items) == 0 {
 				continue
@@ -547,7 +599,22 @@ func plan(s *State, reviewed string) []Command {
 					items = affordable
 				} else {
 					drain(s, p, &commands, "pool-exhausted")
+					if s.Config.SeatsPerSeller > 0 {
+						continue
+					}
 					p = nil
+				}
+			}
+			if p == nil && s.Config.SeatsPerSeller > 0 {
+				occupied := false
+				for _, pool := range sortedPools(s) {
+					if poolSeat(s, pool) == id && isLive(pool) {
+						occupied = true
+						break
+					}
+				}
+				if occupied {
+					continue
 				}
 			}
 			requestID := nextID(s, "request")
@@ -580,8 +647,8 @@ func plan(s *State, reviewed string) []Command {
 			c := base(s, "work-assigned")
 			c.Type = "open"
 			c.PoolID = poolID
-			c.SellerID = id
-			c.SessionID = q.SessionID
+			c.SellerID = q.SellerID
+			c.SessionID = selected.sessionID
 			qc := cloneQuote(*q)
 			c.Quote = &qc
 			c.Amount = new(big.Int).Add(budget, reserved).String()
@@ -592,12 +659,12 @@ func plan(s *State, reviewed string) []Command {
 			c.RequestID = requestID
 			c.ContentIDs = append([]string{}, contentIDs...)
 			r.CommandID = c.CommandID
-			s.Pools[poolID] = &Pool{ID: poolID, SellerID: id, SessionID: q.SessionID, Quote: &qc, OpeningFee: q.Fees.Opening, Fees: q.Fees, Amount: c.Amount, Committed: "0", BlockCapacity: count,
+			s.Pools[poolID] = &Pool{ID: poolID, SellerID: q.SellerID, SeatIndex: selected.index, SessionID: selected.sessionID, Quote: &qc, OpeningFee: q.Fees.Opening, Fees: q.Fees, Amount: c.Amount, Committed: "0", BlockCapacity: count,
 				Funding: "opening", Scheduling: "idle", OpenCommandID: c.CommandID, RequestID: &r.ID}
 			commands = append(commands, c)
 		}
 	}
-	if d := s.QuoteDiscovery; s.Intent == "run" && s.Failure == nil && !complete && !awaiting && d != nil && d.Enabled && d.PendingCommandID == nil && (!d.Requested || d.Armed) && len(validQuotes(s)) == 0 {
+	if d := s.QuoteDiscovery; s.Intent == "run" && s.Failure == nil && !complete && !awaiting && !awaitingSeedClose && d != nil && d.Enabled && d.PendingCommandID == nil && (!d.Requested || d.Armed) && len(validQuotes(s)) == 0 {
 		for _, item := range pendingContent(s) {
 			if claimed[item.ID] {
 				continue
@@ -638,6 +705,9 @@ func plan(s *State, reviewed string) []Command {
 }
 
 func validateConfig(c Config) {
+	if c.SeatsPerSeller < 0 || c.SeatsPerSeller > 16 {
+		fail("Invalid seats per seller")
+	}
 	sats(c.MaxBlockPrice)
 	integer(c.BaseSeats, 1)
 	integer(c.FloatingSeats, 1)
@@ -665,9 +735,36 @@ func drain(s *State, p *Pool, commands *[]Command, reason string) {
 	c.PoolID = p.ID
 	*commands = append(*commands, c)
 }
+func validateSeatSessions(s *State, sessions map[string]string) *map[string]string {
+	for key, sessionID := range sessions {
+		index, err := strconv.ParseInt(key, 10, 64)
+		if err != nil || strconv.FormatInt(index, 10) != key || index < 0 || index >= seatsPerSeller(s) {
+			fail("Invalid seller seats")
+		}
+		identity(sessionID)
+	}
+	return &sessions
+}
+func seatsPerSeller(s *State) int64 { return max(1, s.Config.SeatsPerSeller) }
+func seatKey(s *State, sellerID string, index int64) string {
+	if seatsPerSeller(s) == 1 {
+		return sellerID
+	}
+	return fmt.Sprintf("%d:%s", index, sellerID)
+}
+func seatSeller(s *State, id string) string {
+	if seatsPerSeller(s) == 1 {
+		return id
+	}
+	return id[strings.IndexByte(id, ':')+1:]
+}
+func poolSeat(s *State, p *Pool) string      { return seatKey(s, p.SellerID, p.SeatIndex) }
+func seatMeasured(s *State, id string) bool  { return hasArchive(s, seatSeller(s, id)) }
+func seatSpeed(s *State, id string) *float64 { return sellerSpeed(s, seatSeller(s, id)) }
+
 func hasInFlight(s *State, id string) bool {
 	for _, p := range sortedPools(s) {
-		if p.SellerID == id && p.RequestID != nil {
+		if poolSeat(s, p) == id && p.RequestID != nil {
 			r := s.Requests[*p.RequestID]
 			if r != nil && (r.State == "pending" || r.State == "unresolved") {
 				return true
@@ -678,10 +775,10 @@ func hasInFlight(s *State, id string) bool {
 }
 func speedBefore(s *State, a, b string) bool {
 	av, bv := 0.0, 0.0
-	if v := sellerSpeed(s, a); v != nil {
+	if v := seatSpeed(s, a); v != nil {
 		av = *v
 	}
-	if v := sellerSpeed(s, b); v != nil {
+	if v := seatSpeed(s, b); v != nil {
 		bv = *v
 	}
 	if av != bv {
@@ -697,8 +794,8 @@ func bestSeatFirst(s *State) func(a, b string) int {
 			}
 			return 1
 		}
-		if hasArchive(s, a) != hasArchive(s, b) {
-			if hasArchive(s, a) {
+		if seatMeasured(s, a) != seatMeasured(s, b) {
+			if seatMeasured(s, a) {
 				return -1
 			}
 			return 1
@@ -712,14 +809,14 @@ func bestSeatFirst(s *State) func(a, b string) int {
 		return 0
 	}
 }
-func reviewSeats(s *State, reviewed []string, desired *orderedSet, qualified []Quote) {
+func reviewSeats(s *State, reviewed []string, desired *orderedSet, qualified []string) {
 	for _, id := range reviewed {
-		if !desired.has(id) || !hasArchive(s, id) || hasInFlight(s, id) {
+		if !desired.has(id) || !seatMeasured(s, id) || hasInFlight(s, id) {
 			continue
 		}
 		ranked := []string{}
 		for _, sid := range desired.list() {
-			if hasArchive(s, sid) {
+			if seatMeasured(s, sid) {
 				ranked = append(ranked, sid)
 			}
 		}
@@ -730,25 +827,25 @@ func reviewSeats(s *State, reviewed []string, desired *orderedSet, qualified []Q
 		}
 		measured := []string{}
 		newcomers := []string{}
-		for _, q := range qualified {
-			if desired.has(q.SellerID) {
+		for _, sid := range qualified {
+			if desired.has(sid) {
 				continue
 			}
-			if hasArchive(s, q.SellerID) {
-				measured = append(measured, q.SellerID)
+			if seatMeasured(s, sid) {
+				measured = append(measured, sid)
 			} else {
-				newcomers = append(newcomers, q.SellerID)
+				newcomers = append(newcomers, sid)
 			}
 		}
 		sort.SliceStable(measured, func(i, j int) bool { return speedBefore(s, measured[i], measured[j]) })
-		if len(measured) > 0 && *sellerSpeed(s, measured[0]) > *sellerSpeed(s, id) {
+		if len(measured) > 0 && *seatSpeed(s, measured[0]) > *seatSpeed(s, id) {
 			desired.delete(id)
 			desired.add(measured[0])
 			continue
 		}
 		unmeasured := int64(0)
 		for _, sid := range desired.list() {
-			if !hasArchive(s, sid) {
+			if !seatMeasured(s, sid) {
 				unmeasured++
 			}
 		}

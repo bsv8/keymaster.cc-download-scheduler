@@ -30,6 +30,9 @@ func (s *State) UnmarshalJSON(data []byte) error {
 	if _, ok := keys["manifest"]; !ok {
 		return errUnsupportedSnapshot
 	}
+	if raw, ok := keys["priorityBlocks"]; ok && string(raw) == "null" {
+		return errors.New("Invalid priority blocks")
+	}
 	type plain State
 	var aux plain
 	if err := json.Unmarshal(data, &aux); err != nil {
@@ -171,6 +174,7 @@ type Quote struct {
 
 // Config is the explicit task configuration (no kernel defaults).
 type Config struct {
+	SeatsPerSeller   int64 `json:"seatsPerSeller,omitempty"`
 	MaxBlockPrice    Sats  `json:"maxBlockPrice"`
 	BaseSeats        int64 `json:"baseSeats"`
 	FloatingSeats    int64 `json:"floatingSeats"`
@@ -186,15 +190,16 @@ type Slider struct {
 
 // Seller is the per-seller cumulative profile.
 type Seller struct {
-	ID           string `json:"id"`
-	Online       bool   `json:"online"`
-	Quote        *Quote `json:"quote"`
-	BytesTotal   int64  `json:"bytesTotal"`
-	TimeMsTotal  int64  `json:"timeMsTotal"`
-	Measured     bool   `json:"measured"`
-	LastAt       *int64 `json:"lastAt"`
-	Blacklisted  bool   `json:"blacklisted"`
-	FailureCount int64  `json:"failureCount"`
+	ID           string             `json:"id"`
+	Online       bool               `json:"online"`
+	SeatSessions *map[string]string `json:"seatSessions,omitempty"`
+	Quote        *Quote             `json:"quote"`
+	BytesTotal   int64              `json:"bytesTotal"`
+	TimeMsTotal  int64              `json:"timeMsTotal"`
+	Measured     bool               `json:"measured"`
+	LastAt       *int64             `json:"lastAt"`
+	Blacklisted  bool               `json:"blacklisted"`
+	FailureCount int64              `json:"failureCount"`
 }
 
 // PoolFunding is the funding lifecycle of a fee pool.
@@ -205,6 +210,8 @@ type PoolScheduling = string
 
 // Pool is one seller's fee pool.
 type Pool struct {
+	SeatIndex       int64          `json:"seatIndex,omitempty"`
+	SeedPurchased   bool           `json:"seedPurchased,omitempty"`
 	ID              string         `json:"id"`
 	SellerID        string         `json:"sellerId"`
 	SessionID       string         `json:"sessionId"`
@@ -270,14 +277,15 @@ type State struct {
 	Price          Slider          `json:"price"`
 	Seats          []string        `json:"seats"`
 	// Manifest is the file structure; nil means the seed is not known yet.
-	Manifest   *Manifest           `json:"manifest"`
-	Content    contentStore        `json:"content"`
-	Completed  map[string]string   `json:"completed"`
-	Sellers    map[string]*Seller  `json:"sellers"`
-	Pools      map[string]*Pool    `json:"pools"`
-	Requests   map[string]*Request `json:"requests"`
-	Spent      Sats                `json:"spent"`
-	SeenEvents map[string]bool     `json:"seenEvents"`
+	Manifest       *Manifest           `json:"manifest"`
+	Content        contentStore        `json:"content"`
+	PriorityBlocks []string            `json:"priorityBlocks,omitempty"`
+	Completed      map[string]string   `json:"completed"`
+	Sellers        map[string]*Seller  `json:"sellers"`
+	Pools          map[string]*Pool    `json:"pools"`
+	Requests       map[string]*Request `json:"requests"`
+	Spent          Sats                `json:"spent"`
+	SeenEvents     map[string]bool     `json:"seenEvents"`
 }
 
 // Event is one host fact applied to the kernel.
@@ -293,29 +301,30 @@ type Event struct {
 	ReusedBlockHashes []string `json:"reusedBlockHashes,omitempty"`
 	// reusedWasNull records an explicit JSON null for the optional reuse list,
 	// which rejects like the TypeScript entry (only omission means unprovided).
-	reusedWasNull      bool     `json:"-"`
-	Quote              *Quote   `json:"quote,omitempty"`
-	SellerID           string   `json:"sellerId,omitempty"`
-	Online             *bool    `json:"online,omitempty"`
-	Enabled            *bool    `json:"enabled,omitempty"`
-	InsufficientFunds  bool     `json:"insufficientFunds,omitempty"`
-	PoolID             string   `json:"poolId,omitempty"`
-	SessionID          string   `json:"sessionId,omitempty"`
-	Amount             Sats     `json:"amount,omitempty"`
-	Committed          Sats     `json:"committed,omitempty"`
-	Fees               *Fees    `json:"fees,omitempty"`
-	CommandID          string   `json:"commandId,omitempty"`
-	Released           *bool    `json:"released,omitempty"`
-	RequestID          string   `json:"requestId,omitempty"`
-	Bytes              *int64   `json:"bytes,omitempty"`
-	Accepted           []string `json:"accepted,omitempty"`
-	Paid               string   `json:"paid,omitempty"`
-	AcceptedBlockBytes *int64   `json:"acceptedBlockBytes,omitempty"`
-	StartedAt          int64    `json:"startedAt,omitempty"`
-	EndedAt            int64    `json:"endedAt,omitempty"`
-	SafeToRetry        *bool    `json:"safeToRetry,omitempty"`
-	Returned           string   `json:"returned,omitempty"`
-	Spent              string   `json:"spent,omitempty"`
+	reusedWasNull      bool               `json:"-"`
+	Quote              *Quote             `json:"quote,omitempty"`
+	SellerID           string             `json:"sellerId,omitempty"`
+	Online             *bool              `json:"online,omitempty"`
+	SeatSessions       *map[string]string `json:"seatSessions,omitempty"`
+	Enabled            *bool              `json:"enabled,omitempty"`
+	InsufficientFunds  bool               `json:"insufficientFunds,omitempty"`
+	PoolID             string             `json:"poolId,omitempty"`
+	SessionID          string             `json:"sessionId,omitempty"`
+	Amount             Sats               `json:"amount,omitempty"`
+	Committed          Sats               `json:"committed,omitempty"`
+	Fees               *Fees              `json:"fees,omitempty"`
+	CommandID          string             `json:"commandId,omitempty"`
+	Released           *bool              `json:"released,omitempty"`
+	RequestID          string             `json:"requestId,omitempty"`
+	Bytes              *int64             `json:"bytes,omitempty"`
+	Accepted           []string           `json:"accepted,omitempty"`
+	Paid               string             `json:"paid,omitempty"`
+	AcceptedBlockBytes *int64             `json:"acceptedBlockBytes,omitempty"`
+	StartedAt          int64              `json:"startedAt,omitempty"`
+	EndedAt            int64              `json:"endedAt,omitempty"`
+	SafeToRetry        *bool              `json:"safeToRetry,omitempty"`
+	Returned           string             `json:"returned,omitempty"`
+	Spent              string             `json:"spent,omitempty"`
 
 	EventID    string `json:"eventId"`
 	SeedHash   string `json:"seedHash"`

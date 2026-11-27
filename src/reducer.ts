@@ -1,3 +1,4 @@
+import { debugLog } from "./debug.js";
 import { identity, integer, price, sats, validateFees, validateQuote } from "./math.js";
 import { deriveFileInfo, parseManifestPayload, sameManifest, tailBlockId } from "./manifest.js";
 import type { Event, Quote, Seller, State } from "./types.js";
@@ -55,6 +56,22 @@ export function applyFileInfo(s: State, derived: ReturnType<typeof deriveFileInf
   s.manifest = { blockHashes: [...derived.manifest.blockHashes] };
 }
 
+export function validateSeatSessions(sessions: Record<string, string>, config: State["config"]): Record<string, string> {
+  if (!sessions || typeof sessions !== "object" || Array.isArray(sessions)
+    || Object.keys(sessions).some(index => !/^(0|[1-9][0-9]*)$/.test(index) || Number(index) >= (config.seatsPerSeller || 1))) {
+    throw new Error("Invalid seller seats");
+  }
+  for (const session of Object.values(sessions)) identity(session);
+  return { ...sessions };
+}
+
+export function validatePriorityBlocks(s: State, ids: unknown): asserts ids is string[] {
+  if (!Array.isArray(ids) || ids.some(id => typeof id !== "string" || s.content[id]?.kind !== "block")
+      || new Set(ids).size !== ids.length) {
+    throw new Error("Invalid priority blocks");
+  }
+}
+
 export function reduce(s: State, e: Event) {
   switch (e.type) {
     case "start": case "resume":
@@ -80,6 +97,11 @@ export function reduce(s: State, e: Event) {
     case "pause": if (s.intent !== "cancel") s.intent = "pause"; break;
     case "cancel": s.intent = "cancel"; break;
     case "tick": break;
+    case "prioritize-blocks":
+      validatePriorityBlocks(s, e.blockHashes);
+      if (e.blockHashes.length) s.priorityBlocks = [...e.blockHashes];
+      else delete s.priorityBlocks;
+      break;
     case "limits":
       if (e.maxBlockPrice !== undefined) { sats(e.maxBlockPrice); s.config.maxBlockPrice = e.maxBlockPrice; }
       if (e.baseSeats !== undefined) { integer(e.baseSeats, 1); s.config.baseSeats = e.baseSeats; }
@@ -115,7 +137,10 @@ export function reduce(s: State, e: Event) {
     }
     case "seller": {
       identity(e.sellerId);
-      ensureSeller(s, e.sellerId, false).online = e.online; break;
+      const seller = ensureSeller(s, e.sellerId, false);
+      seller.online = e.online;
+      if (e.seatSessions !== undefined) seller.seatSessions = validateSeatSessions(e.seatSessions, s.config);
+      break;
     }
     case "fees": {
       validateFees(e.fees);
@@ -139,6 +164,11 @@ export function reduce(s: State, e: Event) {
         blockCapacity: 0, purchasedBlocks: 0, funding: "open", scheduling: "idle",
         openCommandId: "", closeCommandId: null, requestId: null, drainReason: null,
         returned: null, refundAvailable: false, openingObserved: true };
+      break;
+    }
+    case "opening-sent": {
+      const p = s.pools[e.poolId];
+      if (!p || p.openCommandId !== e.commandId) throw new Error("Uncorrelated opening");
       break;
     }
     case "opened": {
@@ -172,9 +202,19 @@ export function reduce(s: State, e: Event) {
       if (![p.openCommandId, p.closeCommandId, request?.commandId].includes(e.commandId)) throw new Error("Uncorrelated unknown result");
       if (["closed", "failed", "problem"].includes(p.funding)) break;
       // 结果未知就是错误：池移出调度进问题池，等事后清理，不自动查链、不自动重试。
+      debugLog("reduce.unknown.before", () => ({
+        poolId: p.id, commandId: e.commandId, funding: p.funding,
+        requestId: p.requestId,
+        request: request ? { id: request.id, state: request.state, commandId: request.commandId } : undefined,
+      }));
       if (request?.state === "planned") { request.state = "rejected"; p.requestId = null; }
       else if (request) request.state = "unresolved";
       p.funding = "problem"; p.scheduling = "retired";
+      debugLog("reduce.unknown.after", () => ({
+        poolId: p.id, commandId: e.commandId, funding: p.funding,
+        requestId: p.requestId,
+        request: request ? { id: request.id, state: request.state, commandId: request.commandId } : undefined,
+      }));
       break;
     }
     case "progress": {
@@ -210,6 +250,7 @@ export function reduce(s: State, e: Event) {
       s.spent = String(sats(s.spent) + expected);
       r.state = "settled"; p.requestId = null;
       for (const id of e.accepted) s.completed[id] = "purchased";
+      if (e.accepted.includes(s.seedHash)) p.seedPurchased = true;
       const seller = s.sellers[p.sellerId];
       if (!e.accepted.length) {
         // 确定失败：验收为空（坏块 / 内容校验失败）→ 本任务立即拉黑该卖家。
