@@ -258,8 +258,11 @@ func reduce(s *State, event Event) {
 		if pool.Funding != "opening" && pool.Funding != "problem" {
 			break
 		}
-		pool.OpeningObserved = true
+		if event.ActualOpeningFee != nil {
+			pool.OpeningFee = *event.ActualOpeningFee
+		}
 		s.Spent = addSats(s.Spent, pool.OpeningFee)
+		pool.OpeningObserved = true
 		if pool.Funding == "opening" {
 			pool.Funding = "open"
 		}

@@ -118,7 +118,8 @@ export type Payload =
   /** 宿主验证后的既存池事实，不要求文件或开池报价。 */
   | { type: "pool-available"; poolId: string; sellerId: string; sessionId: string; amount: Sats; committed: Sats; fees: Fees }
   | { type: "opening-sent"; poolId: string; commandId: string }
-  | { type: "opened"; poolId: string; commandId: string }
+  /** 开池交易已观察；实际矿工费来自该交易的输入与输出。 */
+  | { type: "opened"; poolId: string; commandId: string; actualOpeningFee?: Sats }
   | { type: "open-failed"; poolId: string; commandId: string; released: boolean; insufficientFunds?: boolean }
   | { type: "unknown"; poolId: string; commandId: string }
   | { type: "progress"; requestId: string; bytes: number }

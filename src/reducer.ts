@@ -176,8 +176,10 @@ export function reduce(s: State, e: Event) {
       if (!p || p.openCommandId !== e.commandId) throw new Error("Uncorrelated opening");
       if (p.openingObserved) break;
       if (!["opening", "problem"].includes(p.funding)) break;
+      const openingFee = e.actualOpeningFee ?? p.openingFee;
+      s.spent = String(sats(s.spent) + sats(openingFee));
+      p.openingFee = openingFee;
       p.openingObserved = true;
-      s.spent = String(sats(s.spent) + sats(p.openingFee));
       // 晚到的可信事实照常记录；problem 池不因此回到调度。
       if (p.funding === "opening") p.funding = "open";
       break;

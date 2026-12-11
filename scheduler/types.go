@@ -308,6 +308,7 @@ type Event struct {
 	SeatSessions       *map[string]string `json:"seatSessions,omitempty"`
 	Enabled            *bool              `json:"enabled,omitempty"`
 	InsufficientFunds  bool               `json:"insufficientFunds,omitempty"`
+	ActualOpeningFee   *Sats              `json:"actualOpeningFee,omitempty"`
 	PoolID             string             `json:"poolId,omitempty"`
 	SessionID          string             `json:"sessionId,omitempty"`
 	Amount             Sats               `json:"amount,omitempty"`

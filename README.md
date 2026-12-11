@@ -4,7 +4,7 @@ TypeScript 文件采购策略器，唯一源码位于本仓 `src/`；钱包消�
 
 ## 构建与使用
 
-Node.js 22、TypeScript 5.9。本仓运行 `pnpm install && pnpm build`，或使用 TypeScript 编译器执行 `tsc -p tsconfig.json`，输出到 `dist/`；消费前先构建，包导出仅指向 `dist/`。本版本 npm 清单为 `keymaster-trade-scheduler@0.4.0`，npm 上传独立执行，是否已公开以 registry 为准。宿主使用已发布的精确版本，不使用本地 `file:` 或源码 alias 冒充发布依赖。Go 在仓库根目录运行 `go build ./...`，仅依赖标准库；Go 使用根标签 `v0.4.0` 发布，不使用 `go/v...`；导入 `github.com/bsv8/keymaster.cc-download-scheduler/scheduler`，构建不依赖 Node.js。
+Node.js 22、TypeScript 5.9。本仓运行 `pnpm install && pnpm build`，或使用 TypeScript 编译器执行 `tsc -p tsconfig.json`，输出到 `dist/`；消费前先构建，包导出仅指向 `dist/`。本版本 npm 清单为 `keymaster-trade-scheduler@0.4.1`，npm 上传独立执行，是否已公开以 registry 为准。宿主使用已发布的精确版本，不使用本地 `file:` 或源码 alias 冒充发布依赖。Go 在仓库根目录运行 `go build ./...`，仅依赖标准库；Go 使用根标签 `v0.4.1` 发布，不使用 `go/v...`；导入 `github.com/bsv8/keymaster.cc-download-scheduler/scheduler`，构建不依赖 Node.js。
 
 ```ts
 import { createDownloadScheduler, step, restoreTask } from 'keymaster-trade-scheduler';
