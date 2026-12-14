@@ -1,6 +1,9 @@
 package scheduler
 
-import "math/big"
+import (
+	"math/big"
+	"slices"
+)
 
 func ensureSeller(s *State, id string, online bool) *Seller {
 	if s.Sellers[id] == nil {
@@ -400,8 +403,20 @@ func reduce(s *State, event Event) {
 		pool.Committed = committed.String()
 		pool.PurchasedBlocks += int64(acceptedBlocks)
 		s.Spent = addSats(s.Spent, expected.String())
+		prefix := acceptedBlocks > 0 && len(event.Accepted) < len(request.ContentIDs) && slices.Equal(event.Accepted, request.ContentIDs[:len(event.Accepted)])
+		continuing := prefix && request.State == "pending" && pool.Funding == "open" && pool.Scheduling == "serving" && s.Intent == "run" && s.Failure == nil
 		request.State = "settled"
 		pool.RequestID = nil
+		if continuing {
+			ids := append([]string{}, request.ContentIDs[len(event.Accepted):]...)
+			prices := map[string]Sats{}
+			for _, id := range ids {
+				prices[id] = request.Prices[id]
+			}
+			id := nextID(s, "request")
+			s.Requests[id] = &Request{ID: id, PoolID: pool.ID, Quote: cloneQuote(request.Quote), ContentIDs: ids, Prices: prices, StartedAt: s.Now, LastProgressAt: s.Now, State: "planned"}
+			pool.RequestID = &id
+		}
 		for _, id := range event.Accepted {
 			s.Completed[id] = "purchased"
 			if id == s.SeedHash {

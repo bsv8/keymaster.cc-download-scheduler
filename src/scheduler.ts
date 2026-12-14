@@ -1,7 +1,7 @@
 import { debugEnabled, debugLog } from "./debug.js";
 import { availableContent, hasArchive, pendingContent, recommendations, seatCap, sellerSpeed, unmeasuredCap, validQuotes, view } from "./recommend.js";
 import { identity, integer, price, reserve, sats, validateFees, validateQuote } from "./math.js";
-import { applyFileInfo, assertRequestPrices, recordFailedAttempt, reduce, registerSeed, validatePriorityBlocks, validateSeatSessions } from "./reducer.js";
+import { nextId, applyFileInfo, assertRequestPrices, recordFailedAttempt, reduce, registerSeed, validatePriorityBlocks, validateSeatSessions } from "./reducer.js";
 import { deriveFileInfo, parseResume, tailBlockId, type DerivedFileInfo } from "./manifest.js";
 import type { Command, Config, Content, CreateTaskInput, Event, Pool, Quote, Result, State } from "./types.js";
 
@@ -207,7 +207,7 @@ function restoreTaskKernel(snapshot: State): State {
   return s;
 }
 
-function nextId(s: State, kind: string) { return `${s.seedHash}/${kind}/${++s.sequence}`; }
+
 function base(s: State, reason: string) {
   return { commandId: nextId(s, "command"), seedHash: s.seedHash, revision: s.revision, reason };
 }
@@ -404,7 +404,7 @@ function plan(s: State, reviewedSeller?: string): Command[] {
     if (priority.size) {
       items.sort((a, b) => (priority.get(a.id) ?? priority.size) - (priority.get(b.id) ?? priority.size));
     }
-    items = items.slice(0, items[0]?.kind === "seed" ? 1 : Math.min(q.maxBlocks, s.config.poolBlocks));
+    items = items.slice(0, items[0]?.kind === "seed" ? 1 : s.config.poolBlocks);
     if (!items.length) continue;
     if (p) {
       const affordable = [...items];

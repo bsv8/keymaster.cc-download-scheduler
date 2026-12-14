@@ -583,7 +583,7 @@ func plan(s *State, reviewed string) []Command {
 			if len(items) == 0 {
 				continue
 			}
-			limit := min(q.MaxBlocks, s.Config.PoolBlocks)
+			limit := s.Config.PoolBlocks
 			if items[0].Kind == "seed" {
 				limit = 1
 			}

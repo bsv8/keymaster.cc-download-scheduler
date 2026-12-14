@@ -35,7 +35,7 @@ export interface Config {
   seatsPerSeller?: number;
   /** 浮动位：在席且没有速度档案的卖家不超过该数量。 */
   floatingSeats: number;
-  /** 单次购买请求块数上限；不是池的累计购买上限。 */
+  /** 费用池规划块数，下载端在池内按实际报价分批付款。 */
   poolBlocks: number;
   /** 请求停摆超时：连续这么久没有新字节就判停摆，不是整批总时长。 */
   requestTimeoutMs: number;

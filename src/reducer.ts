@@ -72,6 +72,8 @@ export function validatePriorityBlocks(s: State, ids: unknown): asserts ids is s
   }
 }
 
+export function nextId(s: State, kind: string) { return `${s.seedHash}/${kind}/${++s.sequence}`; }
+
 export function reduce(s: State, e: Event) {
   switch (e.type) {
     case "start": case "resume":
@@ -250,7 +252,20 @@ export function reduce(s: State, e: Event) {
       p.committed = String(sats(p.committed) + expected);
       p.purchasedBlocks += acceptedBlocks.length;
       s.spent = String(sats(s.spent) + expected);
+      // A paid prefix releases only those IDs. Carry the rest forward on the
+      // same pool and frozen quote, without asking the planner to select work.
+      const continuing = acceptedBlocks.length > 0 && e.accepted.length < r.contentIds.length
+        && e.accepted.every((id, i) => id === r.contentIds[i]) && r.state === "pending" && p.funding === "open"
+        && p.scheduling === "serving" && s.intent === "run" && !s.failure;
       r.state = "settled"; p.requestId = null;
+      if (continuing) {
+        const contentIds = r.contentIds.slice(e.accepted.length);
+        const id = nextId(s, "request");
+        const prices = Object.fromEntries(contentIds.map(key => [key, r.prices[key]]));
+        s.requests[id] = { id, commandId: "", poolId: p.id, quote: r.quote, contentIds, prices,
+          startedAt: s.now, lastProgressAt: s.now, transferredBytes: 0, state: "planned" };
+        p.requestId = id;
+      }
       for (const id of e.accepted) s.completed[id] = "purchased";
       if (e.accepted.includes(s.seedHash)) p.seedPurchased = true;
       const seller = s.sellers[p.sellerId];

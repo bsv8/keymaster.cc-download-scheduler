@@ -12,7 +12,7 @@ import { createDownloadScheduler, step, restoreTask } from 'keymaster-trade-sche
 const scheduler = createDownloadScheduler({
   maxBlockPrice: '10', // 未设置任务价格杆时的缺省块最高价
   baseSeats: 6, floatingSeats: 2,
-  poolBlocks: 4, // 单次请求上限，不限制池的累计购买量
+  poolBlocks: 4, // 每池规划块数，由下载端在池内分批付款
   requestTimeoutMs: 5000, // 无新字节的停摆时限
 });
 
