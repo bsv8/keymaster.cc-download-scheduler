@@ -183,12 +183,15 @@ func RestoreTask(snapshot State) (state State, err error) {
 	}
 	claims := map[string]bool{}
 	for _, r := range s.Requests {
-		p := s.Pools[r.PoolID]
-		if p == nil {
-			fail("Orphan request")
+		var p *Pool
+		if r.PoolID != nil {
+			p = s.Pools[*r.PoolID]
+			if p == nil {
+				fail("Orphan request")
+			}
 		}
 		if r.Quote.ID == "" {
-			if p.Quote == nil {
+			if p == nil || p.Quote == nil {
 				fail("Missing purchase quote evidence")
 			}
 			r.Quote = cloneQuote(*p.Quote)
@@ -205,7 +208,7 @@ func RestoreTask(snapshot State) (state State, err error) {
 			seen[id] = true
 		}
 		if r.State == "planned" || r.State == "pending" || r.State == "unresolved" {
-			if p.RequestID == nil || *p.RequestID != r.ID {
+			if p != nil && (p.RequestID == nil || *p.RequestID != r.ID) {
 				fail("Request ownership mismatch")
 			}
 			for _, id := range r.ContentIDs {
@@ -252,13 +255,15 @@ func Step(previous State, event Event) (result Result, err error) {
 	reviewed := ""
 	if event.Type == "delivery" {
 		if r := previous.Requests[event.RequestID]; r != nil && r.State != "settled" {
-			if p := previous.Pools[r.PoolID]; p != nil {
-				reviewed = poolSeat(s, p)
-			}
+			reviewed = requestSeat(s, r)
 		}
 	}
 	reduce(s, event)
-	commands := plan(s, reviewed)
+	rejectedID := ""
+	if event.Type == "request-rejected" {
+		rejectedID = event.RequestID
+	}
+	commands := plan(s, reviewed, rejectedID)
 	return Result{State: *s, Commands: commands, View: view(s), NextWakeAt: nextWakeAt(s)}, nil
 }
 func NextWakeAt(s State) *int64 { return nextWakeAt(&s) }
@@ -276,6 +281,11 @@ func nextWakeAt(s *State) *int64 {
 			if r != nil && r.State == "pending" {
 				times = append(times, r.LastProgressAt+s.Config.RequestTimeoutMs)
 			}
+		}
+	}
+	for _, r := range s.Requests {
+		if r.PoolID == nil && r.State == "pending" {
+			times = append(times, r.LastProgressAt+s.Config.RequestTimeoutMs)
 		}
 	}
 	var at *int64
@@ -299,6 +309,9 @@ func workCost(s *State, q Quote, items []Content) *big.Int {
 func workRequired(s *State, q Quote, fees Fees, items []Content) *big.Int {
 	return new(big.Int).Add(workCost(s, q, items), reserve(fees, int64(len(items))))
 }
+
+// dispatchWork 发出已分配工作；p 为 nil 表示零额无池派发（poolId 为 null，
+// 不触达任何池状态），feeVersion 回退到请求冻结报价的费用版本。
 func dispatchWork(s *State, p *Pool, r *Request, commands *[]Command) {
 	r.State = "pending"
 	r.StartedAt = s.Now
@@ -310,7 +323,9 @@ func dispatchWork(s *State, p *Pool, r *Request, commands *[]Command) {
 	}
 	c := base(s, reason)
 	c.Type = "download"
-	c.PoolID = p.ID
+	if p != nil {
+		c.PoolID = &p.ID
+	}
 	c.RequestID = r.ID
 	c.ContentIDs = append([]string{}, r.ContentIDs...)
 	q := cloneQuote(r.Quote)
@@ -322,25 +337,45 @@ func dispatchWork(s *State, p *Pool, r *Request, commands *[]Command) {
 		total.Add(total, sats(v))
 	}
 	c.MaxPayment = total.String()
+	seatIndex := valueOrZero(r.SeatIndex)
+	if p != nil {
+		seatIndex = p.SeatIndex
+	}
+	c.SeatIndex = &seatIndex
 	c.PriceLimit = effectivePrice(s).String()
-	v := p.Fees.Version
-	c.FeeVersion = &v
+	feeVersion := r.Quote.Fees.Version
+	if p != nil {
+		feeVersion = p.Fees.Version
+	}
+	c.FeeVersion = &feeVersion
 	r.CommandID = c.CommandID
-	p.RequestID = &r.ID
-	p.Scheduling = "serving"
+	if p != nil {
+		p.RequestID = &r.ID
+		p.Scheduling = "serving"
+	}
 	*commands = append(*commands, c)
 }
 
 // plan assigns exclusive work before preparing funding. Completion of one
 // request reviews only that seller; no global round or pool-lifetime block cap.
-func plan(s *State, reviewed string) []Command {
+func plan(s *State, reviewed, rejectedID string) []Command {
+	failedSeats := map[string]bool{}
 	commands := []Command{}
 	for _, r := range sortedRequests(s) {
+		if r.ID == rejectedID && r.State == "rejected" {
+			failedSeats[requestSeat(s, r)] = true
+		}
 		if r.State != "pending" || s.Now < r.LastProgressAt+s.Config.RequestTimeoutMs {
 			continue
 		}
-		p := s.Pools[r.PoolID]
 		r.State = "unresolved"
+		if r.PoolID == nil {
+			r.State = "rejected"
+			failedSeats[requestSeat(s, r)] = true
+			recordFailedAttempt(s.Sellers[r.Quote.SellerID], r.TransferredBytes, r.StartedAt, s.Now)
+			continue
+		}
+		p := s.Pools[*r.PoolID]
 		recordFailedAttempt(s.Sellers[p.SellerID], r.TransferredBytes, r.StartedAt, s.Now)
 		drain(s, p, &commands, "request-timeout")
 		p.Funding = "problem"
@@ -369,8 +404,8 @@ func plan(s *State, reviewed string) []Command {
 				latest = r
 			}
 		}
-		if latest != nil {
-			seedPoolID = latest.PoolID
+		if latest != nil && latest.PoolID != nil {
+			seedPoolID = *latest.PoolID
 		}
 	}
 	awaitingSeedClose := seedPoolID != "" && s.Pools[seedPoolID].Funding != "closed"
@@ -392,6 +427,9 @@ func plan(s *State, reviewed string) []Command {
 					}
 				}
 				id := seatKey(s, q.SellerID, index)
+				if failedSeats[id] {
+					continue
+				}
 				seats[id] = seat{q, index, sessionID}
 				ids = append(ids, id)
 			}
@@ -486,6 +524,27 @@ func plan(s *State, reviewed string) []Command {
 		}
 		drain(s, p, &commands, exit)
 	}
+	// 无池计划工作（部分交付续批）继续派发：席位仍被期望且报价未过期时直接发出；
+	// 退出/终态条件下取消尚未形成购买授权的计划工作（pending/unresolved 责任保留）。
+	if !awaitingSeedClose {
+		for _, r := range sortedRequests(s) {
+			if r.State != "planned" || r.PoolID != nil {
+				continue
+			}
+			seatID := seatKey(s, r.Quote.SellerID, valueOrZero(r.SeatIndex))
+			if !enabled {
+				if s.Failure == nil || s.Intent != "run" || complete {
+					r.State = "rejected"
+				}
+				continue
+			}
+			if s.Failure != nil || r.Quote.ExpiresAt <= s.Now || (!awaiting && !desired.has(seatID)) {
+				r.State = "rejected"
+				continue
+			}
+			dispatchWork(s, nil, r, &commands)
+		}
+	}
 	// 已持久化的分配继续；新分配与既有工作的执行分开。
 	if s.Intent == "run" && !complete {
 		for _, p := range sortedPools(s) {
@@ -563,7 +622,7 @@ func plan(s *State, reviewed string) []Command {
 			if old != nil {
 				continue
 			}
-			if p != nil && p.Funding != "open" {
+			if hasInFlight(s, id) {
 				continue
 			}
 			selected, ok := seats[id]
@@ -589,6 +648,35 @@ func plan(s *State, reviewed string) []Command {
 			}
 			if int64(len(items)) > limit {
 				items = items[:limit]
+			}
+			// 池计划可跨多个 Kind 5。付款责任变化时由下一次分配处理剩余内容。
+			firstZero := workCost(s, *q, items[:min(q.MaxBlocks, int64(len(items)))]).Sign() == 0
+			for i := q.MaxBlocks; i < int64(len(items)); i += q.MaxBlocks {
+				batch := items[i:min(i+q.MaxBlocks, int64(len(items)))]
+				if (workCost(s, *q, batch).Sign() == 0) != firstZero {
+					items = items[:i]
+					break
+				}
+			}
+			// 本批金额为零时直接派发：不要求池已开、不推进任何池状态。
+			if workCost(s, *q, items).Sign() == 0 {
+				tail, hasTail := tailBlockID(s.Manifest)
+				prices := map[string]Sats{}
+				contentIDs := []string{}
+				for _, item := range items {
+					prices[item.ID] = price(*q, item, hasTail && item.Kind == "block" && item.ID == tail).String()
+					contentIDs = append(contentIDs, item.ID)
+					claimed[item.ID] = true
+				}
+				requestID := nextID(s, "request")
+				seatIndex := selected.index
+				r := &Request{ID: requestID, Quote: cloneQuote(*q), SessionID: selected.sessionID, SeatIndex: &seatIndex, ContentIDs: contentIDs, Prices: prices, StartedAt: s.Now, LastProgressAt: s.Now, State: "planned"}
+				s.Requests[requestID] = r
+				dispatchWork(s, nil, r, &commands)
+				continue
+			}
+			if p != nil && p.Funding != "open" {
+				continue
 			}
 			if p != nil {
 				affordable := append([]Content{}, items...)
@@ -636,7 +724,8 @@ func plan(s *State, reviewed string) []Command {
 					count++
 				}
 			}
-			r := &Request{ID: requestID, CommandID: "", PoolID: poolID, Quote: cloneQuote(*q), ContentIDs: contentIDs, Prices: prices, StartedAt: s.Now, LastProgressAt: s.Now, State: "planned"}
+			poolIDPtr := poolID
+			r := &Request{ID: requestID, CommandID: "", PoolID: &poolIDPtr, Quote: cloneQuote(*q), ContentIDs: contentIDs, Prices: prices, StartedAt: s.Now, LastProgressAt: s.Now, State: "planned"}
 			s.Requests[requestID] = r
 			if p != nil {
 				dispatchWork(s, p, r, &commands)
@@ -646,7 +735,7 @@ func plan(s *State, reviewed string) []Command {
 			reserved := reserve(q.Fees, int64(len(items)))
 			c := base(s, "work-assigned")
 			c.Type = "open"
-			c.PoolID = poolID
+			c.PoolID = &poolID
 			c.SellerID = q.SellerID
 			c.SessionID = selected.sessionID
 			qc := cloneQuote(*q)
@@ -695,7 +784,7 @@ func plan(s *State, reviewed string) []Command {
 		}
 		c := base(s, reason)
 		c.Type = "close"
-		c.PoolID = p.ID
+		c.PoolID = &p.ID
 		c.Committed = p.Committed
 		p.Funding = "closing"
 		p.CloseCommandID = &c.CommandID
@@ -732,7 +821,7 @@ func drain(s *State, p *Pool, commands *[]Command, reason string) {
 	p.DrainReason = &reason
 	c := base(s, reason)
 	c.Type = "drain"
-	c.PoolID = p.ID
+	c.PoolID = &p.ID
 	*commands = append(*commands, c)
 }
 func validateSeatSessions(s *State, sessions map[string]string) *map[string]string {
@@ -762,6 +851,13 @@ func poolSeat(s *State, p *Pool) string      { return seatKey(s, p.SellerID, p.S
 func seatMeasured(s *State, id string) bool  { return hasArchive(s, seatSeller(s, id)) }
 func seatSpeed(s *State, id string) *float64 { return sellerSpeed(s, seatSeller(s, id)) }
 
+func requestSeat(s *State, r *Request) string {
+	if r.PoolID != nil {
+		return poolSeat(s, s.Pools[*r.PoolID])
+	}
+	return seatKey(s, r.Quote.SellerID, valueOrZero(r.SeatIndex))
+}
+
 func hasInFlight(s *State, id string) bool {
 	for _, p := range sortedPools(s) {
 		if poolSeat(s, p) == id && p.RequestID != nil {
@@ -771,7 +867,20 @@ func hasInFlight(s *State, id string) bool {
 			}
 		}
 	}
+	// 无池（零额）请求同样占用席位在途名额，按其会话+席位归属判定。
+	for _, r := range s.Requests {
+		if r.PoolID == nil && (r.State == "pending" || r.State == "unresolved") && seatKey(s, r.Quote.SellerID, valueOrZero(r.SeatIndex)) == id {
+			return true
+		}
+	}
 	return false
+}
+
+func valueOrZero(v *int64) int64 {
+	if v == nil {
+		return 0
+	}
+	return *v
 }
 func speedBefore(s *State, a, b string) bool {
 	av, bv := 0.0, 0.0

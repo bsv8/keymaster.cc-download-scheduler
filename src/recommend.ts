@@ -133,7 +133,7 @@ export function view(s: State): View {
       bytesPerSecond: sellerSpeed(s, x.id), measured: x.measured,
       bytesTotal: x.bytesTotal, timeMsTotal: x.timeMsTotal, lastAt: x.lastAt,
     }])),
-    actualBytesPerSecond: [...new Set(serving.map(p => p.sellerId))].reduce((sum, id) => sum + (sellerSpeed(s, id) ?? 0), 0),
+    actualBytesPerSecond: [...new Set([...serving.map(p => p.sellerId), ...requests.filter(r => r.poolId === null).map(r => r.quote.sellerId)])].reduce((sum, id) => sum + (sellerSpeed(s, id) ?? 0), 0),
     sustainableBytesPerSecond: [...new Set(active.map(p => p.sellerId))].reduce((sum, id) => sum + (sellerSpeed(s, id) ?? 0), 0),
     facts: {
       eligible: eligibleIds.size, aboveCeiling, measured,

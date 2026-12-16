@@ -101,7 +101,7 @@ export function restoreTask(snapshot: State): State {
       reason: error instanceof Error ? error.message : String(error),
       requests: Object.values(snapshot.requests ?? {}).map(request => ({
         id: request.id, poolId: request.poolId, state: request.state,
-        poolRequestId: snapshot.pools?.[request.poolId]?.requestId,
+        poolRequestId: request.poolId === null ? undefined : snapshot.pools?.[request.poolId]?.requestId,
       })),
     }));
     throw error;
@@ -189,9 +189,10 @@ function restoreTaskKernel(snapshot: State): State {
   }
   const claims = new Set<string>();
   for (const r of Object.values(s.requests)) {
-    if (!s.pools[r.poolId] || r.contentIds.some(id => !s.content[id])) throw new Error("Orphan request");
+    if ((r.poolId !== null && !s.pools[r.poolId]) || r.contentIds.some(id => !s.content[id])) throw new Error("Orphan request");
     if (new Set(r.contentIds).size !== r.contentIds.length) throw new Error("Duplicate request content");
     if (!r.quote) {
+      if (r.poolId === null) throw new Error("Missing purchase quote evidence");
       const original = s.pools[r.poolId].quote;
       if (!original) throw new Error("Missing purchase quote evidence");
       r.quote = clone(original);
@@ -199,7 +200,7 @@ function restoreTaskKernel(snapshot: State): State {
     if ("blockBytes" in (r.quote as object)) delete (r.quote as unknown as Record<string, unknown>).blockBytes;
     validateQuote(r.quote);
     if (["planned", "pending", "unresolved"].includes(r.state)) {
-      if (s.pools[r.poolId].requestId !== r.id) throw new Error("Request ownership mismatch");
+      if (r.poolId !== null && s.pools[r.poolId].requestId !== r.id) throw new Error("Request ownership mismatch");
       for (const id of r.contentIds) { if (claims.has(id) || s.completed[id]) throw new Error("Duplicate outstanding content"); claims.add(id); }
     }
   }
@@ -239,11 +240,19 @@ function poolSeat(s: State, p: Pool): string {
   return seatKey(s, p.sellerId, p.seatIndex ?? 0);
 }
 
+function requestSeat(s: State, r: State["requests"][string]): string {
+  return r.poolId === null ? seatKey(s, r.quote.sellerId, r.seatIndex ?? 0) : poolSeat(s, s.pools[r.poolId]);
+}
+
 function hasInFlight(s: State, id: string): boolean {
-  return Object.values(s.pools).some(p => {
+  if (Object.values(s.pools).some(p => {
     const r = p.requestId ? s.requests[p.requestId] : undefined;
     return poolSeat(s, p) === id && !!r && (r.state === "pending" || r.state === "unresolved");
-  });
+  })) return true;
+  // 无池（零额）请求同样占用席位在途名额，按其会话+席位归属判定。
+  return Object.values(s.requests).some(r => r.poolId === null
+    && (r.state === "pending" || r.state === "unresolved")
+    && seatKey(s, r.quote.sellerId, r.seatIndex ?? 0) === id);
 }
 
 function seatMeasured(s: State, id: string) { return hasArchive(s, seatSeller(s, id)); }
@@ -280,14 +289,16 @@ function contentCost(s: State, q: Quote, items: Content[]): bigint {
   return items.reduce((n, item) => n + price(q, item, item.kind === "block" && item.id === tail), 0n);
 }
 
-/** 一份工作从准备资金起排他占用内容；池可用后发出同一份工作。 */
-function dispatch(s: State, p: Pool, r: State["requests"][string], commands: Command[]) {
+/** 一份工作从准备资金起排他占用内容；池可用后发出同一份工作。
+ * 零额批次 p 为 null：直接派发，poolId 为 null，不触达任何池状态。 */
+function dispatch(s: State, p: Pool | null, r: State["requests"][string], commands: Command[]) {
   r.state = "pending"; r.startedAt = s.now; r.lastProgressAt = s.now;
   const command: Command = { ...base(s, s.content[r.contentIds[0]].kind === "seed" ? "seed-first" : "download"),
-    type: "download", poolId: p.id, requestId: r.id, quote: clone(r.quote), contentIds: [...r.contentIds], prices: { ...r.prices },
+    type: "download", poolId: p?.id ?? null, seatIndex: p?.seatIndex ?? r.seatIndex ?? 0, requestId: r.id, quote: clone(r.quote), contentIds: [...r.contentIds], prices: { ...r.prices },
     maxPayment: String(Object.values(r.prices).reduce((n, v) => n + sats(v), 0n)),
-    priceLimit: String(recommendations(s).effective), feeVersion: p.fees.version };
-  r.commandId = command.commandId; p.requestId = r.id; p.scheduling = "serving";
+    priceLimit: String(recommendations(s).effective), feeVersion: p?.fees.version ?? r.quote.fees.version };
+  r.commandId = command.commandId;
+  if (p) { p.requestId = r.id; p.scheduling = "serving"; }
   commands.push(command);
 }
 
@@ -306,18 +317,24 @@ function inCreationOrder<T extends { id: string }>(items: Record<string, T>): T[
   });
 }
 
-function plan(s: State, reviewedSeller?: string): Command[] {
+function plan(s: State, reviewedSeller?: string, rejectedId?: string): Command[] {
   const commands: Command[] = [];
   const pools = inCreationOrder(s.pools);
   const requests = inCreationOrder(s.requests);
+  // 本轮暂不再选刚失败的席位，下一次外部事件仍按原策略评估。
+  const failedSeats = new Set<string>();
   for (const r of requests) {
+    if (r.id === rejectedId && r.state === "rejected") failedSeats.add(requestSeat(s, r));
     if (r.state !== "pending" || s.now < r.lastProgressAt + s.config.requestTimeoutMs) continue;
-    const p = s.pools[r.poolId];
+    const p = r.poolId === null ? undefined : s.pools[r.poolId];
     // 超时不能证明已发授权的责任消失。留作未决，不能重买原内容。
-    r.state = "unresolved";
-    recordFailedAttempt(s.sellers[p.sellerId], r.transferredBytes, r.startedAt, s.now);
-    drain(s, p, commands, "request-timeout");
-    p.funding = "problem"; p.scheduling = "retired";
+    if (!p) failedSeats.add(requestSeat(s, r));
+    r.state = r.poolId === null ? "rejected" : "unresolved";
+    recordFailedAttempt(s.sellers[p ? p.sellerId : r.quote.sellerId], r.transferredBytes, r.startedAt, s.now);
+    if (p) {
+      drain(s, p, commands, "request-timeout");
+      p.funding = "problem"; p.scheduling = "retired";
+    }
   }
   const rec = recommendations(s);
   if (s.quoteDiscovery && validQuotes(s).length) {
@@ -327,16 +344,16 @@ function plan(s: State, reviewedSeller?: string): Command[] {
   const enabled = s.intent === "run" && !s.failure && !complete;
   const awaitingManifest = s.manifest === null && pendingContent(s).length === 0;
   const seedPoolId = pools.find(p => p.seedPurchased)?.id
-    ?? (s.completed[s.seedHash] === "purchased" ? requests
+    ?? (s.completed[s.seedHash] === "purchased" ? (requests
       .filter(r => r.state === "settled" && r.contentIds.includes(s.seedHash))
-      .sort((a, b) => b.startedAt - a.startedAt || (b.id < a.id ? -1 : b.id > a.id ? 1 : 0))[0]?.poolId : undefined);
+      .sort((a, b) => b.startedAt - a.startedAt || (b.id < a.id ? -1 : b.id > a.id ? 1 : 0))[0]?.poolId ?? undefined) : undefined);
   const awaitingSeedClose = seedPoolId !== undefined && s.pools[seedPoolId]?.funding !== "closed";
   const qualified = enabled ? rec.quotes : [];
   const seats = new Map(qualified.flatMap(quote => (
     s.sellers[quote.sellerId].seatSessions
       ? Object.entries(s.sellers[quote.sellerId].seatSessions!).map(([index, sessionId]) => ({ index: Number(index), sessionId }))
       : Array.from({ length: s.config.seatsPerSeller || 1 }, (_, index) => ({ index, sessionId: quote.sessionId }))
-  ).map(seat => [seatKey(s, quote.sellerId, seat.index), { quote, ...seat }] as const)));
+  ).filter(seat => !failedSeats.has(seatKey(s, quote.sellerId, seat.index))).map(seat => [seatKey(s, quote.sellerId, seat.index), { quote, ...seat }] as const)));
   const ids = [...seats.keys()];
   const desired = new Set(s.seats.filter(id => awaitingManifest || seats.has(id)));
   const trimmed = new Set<string>();
@@ -371,6 +388,19 @@ function plan(s: State, reviewedSeller?: string): Command[] {
     drain(s, p, commands, exit);
   }
 
+  // 无池计划工作（部分交付续批）继续派发：席位仍被期望且报价未过期时直接发出；
+  // 退出/终态条件下取消尚未形成购买授权的计划工作（pending/unresolved 责任保留）。
+  if (!awaitingSeedClose) for (const r of requests) {
+    if (r.state !== "planned" || r.poolId !== null) continue;
+    const seatId = seatKey(s, r.quote.sellerId, r.seatIndex ?? 0);
+    if (!enabled) {
+      if (!s.failure || s.intent !== "run" || complete) r.state = "rejected";
+      continue;
+    }
+    if (s.failure || r.quote.expiresAt <= s.now || (!awaitingManifest && !desired.has(seatId))) { r.state = "rejected"; continue; }
+    dispatch(s, null, r, commands);
+  }
+
   // 已分配且已持久化的工作继续；终态错误仅阻止新分配，不能随回调顺序撤销它。
   if (s.intent === "run" && !complete) for (const p of pools) {
     const r = p.requestId ? s.requests[p.requestId] : undefined;
@@ -396,7 +426,7 @@ function plan(s: State, reviewedSeller?: string): Command[] {
     let p = pools.find(p => poolSeat(s, p) === id && live(p) && active(p));
     const old = p?.requestId ? s.requests[p.requestId] : undefined;
     if (old) continue;
-    if (p && p.funding !== "open") continue;
+    if (hasInFlight(s, id)) continue;
     const seat = seats.get(id);
     if (!seat) continue;
     const q = seat.quote;
@@ -406,6 +436,33 @@ function plan(s: State, reviewedSeller?: string): Command[] {
     }
     items = items.slice(0, items[0]?.kind === "seed" ? 1 : s.config.poolBlocks);
     if (!items.length) continue;
+    // 一份池计划可跨多个 Kind 5。批次金额从零变为正额或反向变化时，
+    // 后续内容留给下一次分配，不能沿用前批的付款责任。
+    const firstZero = contentCost(s, q, items.slice(0, q.maxBlocks)) === 0n;
+    for (let i = q.maxBlocks; i < items.length; i += q.maxBlocks) {
+      if ((contentCost(s, q, items.slice(i, i + q.maxBlocks)) === 0n) !== firstZero) {
+        items = items.slice(0, i);
+        break;
+      }
+    }
+    // 本批金额（含混合报价下仅 Seed 免费等组合）为零时直接派发，不要求池已开、
+    // 不推进任何池状态；金额大于零才走既有开池/复用池路径。
+    {
+      const tailForAmount = tailBlockId(s.manifest);
+      const batchPrices = Object.fromEntries(items.map(item => [item.id, String(price(q, item, item.kind === "block" && item.id === tailForAmount))]));
+      const batchAmount = Object.values(batchPrices).reduce((n, v) => n + sats(v), 0n);
+      if (batchAmount === 0n) {
+        const requestId = nextId(s, "request");
+        const work: State["requests"][string] = { id: requestId, commandId: "", poolId: null,
+          sessionId: seat.sessionId, seatIndex: seat.index, quote: clone(q), contentIds: items.map(item => item.id), prices: batchPrices,
+          startedAt: s.now, lastProgressAt: s.now, transferredBytes: 0, state: "planned" };
+        s.requests[requestId] = work;
+        for (const item of items) claimed.add(item.id);
+        dispatch(s, null, work, commands);
+        continue;
+      }
+    }
+    if (p && p.funding !== "open") continue;
     if (p) {
       const affordable = [...items];
       while (affordable.length && contentCost(s, q, affordable) + reserve(p.fees, affordable.length) > sats(p.amount) - sats(p.committed)) affordable.pop();
@@ -473,6 +530,9 @@ export function nextWakeAt(s: State): number | null {
       if (r.state === "pending") times.push(r.lastProgressAt + s.config.requestTimeoutMs);
     }
   }
+  for (const r of Object.values(s.requests)) {
+    if (r.poolId === null && r.state === "pending") times.push(r.lastProgressAt + s.config.requestTimeoutMs);
+  }
   const future = times.filter(t => t > s.now);
   return future.length ? Math.min(...future) : null;
 }
@@ -499,8 +559,9 @@ function stepKernel(previous: State, event: Event): Result {
   const s = clone(previous);
   s.now = event.receivedAt; s.revision++; s.seenEvents[event.eventId] = true;
   reduce(s, event);
-  const reviewedPool = event.type === "delivery" && previous.requests[event.requestId]?.state !== "settled"
-    ? previous.pools[previous.requests[event.requestId]?.poolId] : undefined;
-  const commands = plan(s, reviewedPool && poolSeat(s, reviewedPool));
+  const reviewedRequest = event.type === "delivery" ? previous.requests[event.requestId] : undefined;
+  const reviewedSeat = reviewedRequest && reviewedRequest.state !== "settled"
+    ? requestSeat(previous, reviewedRequest) : undefined;
+  const commands = plan(s, reviewedSeat, event.type === "request-rejected" ? event.requestId : undefined);
   return { state: s, commands, view: view(s), nextWakeAt: nextWakeAt(s) };
 }

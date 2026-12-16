@@ -245,7 +245,12 @@ type Request struct {
 	Quote            Quote           `json:"quote"`
 	ID               string          `json:"id"`
 	CommandID        string          `json:"commandId"`
-	PoolID           string          `json:"poolId"`
+	// PoolID 是费用池 ID；零额（无付款责任）批次为 null，不建立虚拟池。
+	PoolID *string `json:"poolId"`
+	// SessionID 是无池请求绑定的交付会话 ID（仅 PoolID 为 null 时存在）。
+	SessionID string `json:"sessionId,omitempty"`
+	// SeatIndex 是无池请求绑定的席位序号（仅 PoolID 为 null 时存在）。
+	SeatIndex        *int64          `json:"seatIndex,omitempty"`
 	ContentIDs       []string        `json:"contentIds"`
 	Prices           map[string]Sats `json:"prices"`
 	StartedAt        int64           `json:"startedAt"`
@@ -341,7 +346,10 @@ type Command struct {
 	Reason    string `json:"reason"`
 	Type      string `json:"type"`
 
-	PoolID        string          `json:"poolId,omitempty"`
+	// PoolID 是费用池 ID；download 命令在零额无池派发时为 null（见 MarshalJSON）。
+	PoolID        *string         `json:"poolId,omitempty"`
+	// SeatIndex 是 download 命令所属席位序号（仅 download 命令携带，含 0）。
+	SeatIndex     *int64          `json:"seatIndex,omitempty"`
 	SellerID      string          `json:"sellerId,omitempty"`
 	SessionID     string          `json:"sessionId,omitempty"`
 	Quote         *Quote          `json:"quote,omitempty"`
@@ -357,6 +365,23 @@ type Command struct {
 	PriceLimit    string          `json:"priceLimit,omitempty"`
 	FeeVersion    *int64          `json:"feeVersion,omitempty"`
 	Committed     string          `json:"committed,omitempty"`
+}
+
+// MarshalJSON emits poolId:null explicitly for pool-less download commands so
+// the wire shape matches the TypeScript SDK field-for-field; other command
+// types omit the field when no pool is bound.
+func (c Command) MarshalJSON() ([]byte, error) {
+	type Alias Command
+	data, err := json.Marshal((*Alias)(&c))
+	if err != nil || c.Type != "download" || c.PoolID != nil {
+		return data, err
+	}
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(data, &fields); err != nil {
+		return nil, err
+	}
+	fields["poolId"] = json.RawMessage("null")
+	return json.Marshal(fields)
 }
 
 // SliderView is the price slider projection.

@@ -235,8 +235,8 @@ export function reduce(s: State, e: Event) {
       if (!r) throw new Error("Unknown delivery request");
       if (r.state === "settled") break;
       if (!["pending", "unresolved"].includes(r.state)) throw new Error("Delivery without outstanding purchase authorization");
-      const p = s.pools[r.poolId];
-      if (["closed", "failed"].includes(p.funding)) throw new Error("Delivery after pool settlement");
+      const p = r.poolId === null ? undefined : s.pools[r.poolId];
+      if (p && ["closed", "failed"].includes(p.funding)) throw new Error("Delivery after pool settlement");
       integer(e.startedAt); integer(e.endedAt, e.startedAt + 1);
       if (e.endedAt > s.now) throw new Error("Future delivery");
       if (new Set(e.accepted).size !== e.accepted.length || e.accepted.some(id => !r.contentIds.includes(id))) throw new Error("Invalid accepted content");
@@ -248,27 +248,33 @@ export function reduce(s: State, e: Event) {
       if (acceptedBlocks.length === 0 ? e.acceptedBlockBytes !== 0 : e.acceptedBlockBytes <= 0) throw new Error("Invalid accepted bytes");
       const expected = e.accepted.reduce((n, id) => n + sats(r.prices[id]), 0n);
       if (sats(e.paid) !== expected) throw new Error("Payment differs from authorization");
-      if (sats(p.committed) + expected > sats(p.amount)) throw new Error("Pool overspend");
-      p.committed = String(sats(p.committed) + expected);
-      p.purchasedBlocks += acceptedBlocks.length;
+      if (p) {
+        if (sats(p.committed) + expected > sats(p.amount)) throw new Error("Pool overspend");
+        p.committed = String(sats(p.committed) + expected);
+        p.purchasedBlocks += acceptedBlocks.length;
+      }
       s.spent = String(sats(s.spent) + expected);
       // A paid prefix releases only those IDs. Carry the rest forward on the
-      // same pool and frozen quote, without asking the planner to select work.
+      // same pool (or the same pool-less session) and frozen quote, without
+      // asking the planner to select work.
       const continuing = acceptedBlocks.length > 0 && e.accepted.length < r.contentIds.length
-        && e.accepted.every((id, i) => id === r.contentIds[i]) && r.state === "pending" && p.funding === "open"
-        && p.scheduling === "serving" && s.intent === "run" && !s.failure;
-      r.state = "settled"; p.requestId = null;
+        && e.accepted.every((id, i) => id === r.contentIds[i]) && r.state === "pending"
+        && (!p || (p.funding === "open" && p.scheduling === "serving")) && s.intent === "run" && !s.failure;
+      r.state = "settled";
+      if (p) p.requestId = null;
       if (continuing) {
         const contentIds = r.contentIds.slice(e.accepted.length);
         const id = nextId(s, "request");
         const prices = Object.fromEntries(contentIds.map(key => [key, r.prices[key]]));
-        s.requests[id] = { id, commandId: "", poolId: p.id, quote: r.quote, contentIds, prices,
+        s.requests[id] = { id, commandId: "", poolId: p?.id ?? null,
+          ...(p ? {} : { sessionId: r.sessionId, seatIndex: r.seatIndex }),
+          quote: r.quote, contentIds, prices,
           startedAt: s.now, lastProgressAt: s.now, transferredBytes: 0, state: "planned" };
-        p.requestId = id;
+        if (p) p.requestId = id;
       }
       for (const id of e.accepted) s.completed[id] = "purchased";
-      if (e.accepted.includes(s.seedHash)) p.seedPurchased = true;
-      const seller = s.sellers[p.sellerId];
+      if (p && e.accepted.includes(s.seedHash)) p.seedPurchased = true;
+      const seller = s.sellers[p ? p.sellerId : r.quote.sellerId];
       if (!e.accepted.length) {
         // 确定失败：验收为空（坏块 / 内容校验失败）→ 本任务立即拉黑该卖家。
         seller.blacklisted = true; seller.failureCount++;
@@ -279,19 +285,21 @@ export function reduce(s: State, e: Event) {
         seller.timeMsTotal += e.endedAt - e.startedAt;
         seller.measured = true; seller.lastAt = e.endedAt;
       }
-      if (p.funding === "open" && p.scheduling !== "draining" && p.scheduling !== "retired") p.scheduling = "serving";
+      if (p && p.funding === "open" && p.scheduling !== "draining" && p.scheduling !== "retired") p.scheduling = "serving";
       break;
     }
     case "request-rejected": {
       const r = s.requests[e.requestId];
       if (!r || !["pending", "unresolved"].includes(r.state)) break;
-      const p = s.pools[r.poolId];
-      if (!e.safeToRetry) {
+      const p = r.poolId === null ? undefined : s.pools[r.poolId];
+      if (r.poolId !== null && !e.safeToRetry) {
         // 不可安全重试不是“卖家有错”的证据，更不能释放已发授权。
-        r.state = "unresolved"; p.funding = "problem"; p.scheduling = "retired";
+        r.state = "unresolved";
+        if (p) { p.funding = "problem"; p.scheduling = "retired"; }
       } else {
-        r.state = "rejected"; p.requestId = null;
-        if (p.scheduling !== "retired") { p.scheduling = "draining"; p.drainReason = "request-rejected"; }
+        r.state = "rejected";
+        if (p) p.requestId = null;
+        if (p && p.scheduling !== "retired") { p.scheduling = "draining"; p.drainReason = "request-rejected"; }
       }
       break;
     }

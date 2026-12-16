@@ -1,7 +1,7 @@
 {
   "name": "keymaster-trade-scheduler",
   "packageManager": "pnpm@11.5.1",
-  "version": "0.4.2",
+  "version": "0.5.0",
   "type": "module",
   "description": "Deterministic, task-oriented download and funding-pool decisions",
   "exports": { ".": { "types": "./dist/index.d.ts", "import": "./dist/index.js", "default": "./dist/index.js" } },

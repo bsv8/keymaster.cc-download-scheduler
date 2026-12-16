@@ -160,6 +160,12 @@ func view(s *State) View {
 		}
 	}
 	serving := make([]*Pool, 0)
+	servingQuotes := make([]Quote, 0)
+	for _, request := range requests {
+		if request.PoolID == nil {
+			servingQuotes = append(servingQuotes, Quote{SellerID: request.Quote.SellerID})
+		}
+	}
 	active := make([]*Pool, 0)
 	for _, pool := range live {
 		if pool.Funding == "open" && pool.RequestID != nil && pool.Scheduling == "serving" {
@@ -401,7 +407,7 @@ func view(s *State) View {
 		Funds:                     funds,
 		Price:                     priceView,
 		SellerSpeeds:              speeds,
-		ActualBytesPerSecond:      totalSpeed(s, poolQuotes(serving)),
+		ActualBytesPerSecond:      totalSpeed(s, append(poolQuotes(serving), servingQuotes...)),
 		SustainableBytesPerSecond: totalSpeed(s, poolQuotes(active)),
 		Facts: ViewFacts{
 			Eligible:           len(eligible),

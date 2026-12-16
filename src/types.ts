@@ -77,7 +77,14 @@ export interface Pool {
   returned: Sats | null; refundAvailable: boolean; openingObserved: boolean;
 }
 export interface Request {
-  id: string; commandId: string; poolId: string; contentIds: string[];
+  id: string; commandId: string;
+  /** 费用池 ID；零额（无付款责任）批次为 null，不建立虚拟池。 */
+  poolId: string | null;
+  /** 无池请求绑定的交付会话 ID（仅 poolId 为 null 时存在）。 */
+  sessionId?: string;
+  /** 无池请求绑定的席位序号（仅 poolId 为 null 时存在）。 */
+  seatIndex?: number;
+  contentIds: string[];
   /** 本次工作的报价；更换报价不重置费用池累计付款。 */
   quote: Quote;
   prices: Record<string, Sats>; startedAt: number; lastProgressAt: number;
@@ -138,7 +145,7 @@ export type Command = CommandBase & (
   | { type: "discover" }
   | { type: "open"; poolId: string; sellerId: string; sessionId: string; quote: Quote;
       amount: Sats; contentBudget: Sats; reserve: Sats; openingFee: Sats; blockCapacity: number; requestId: string; contentIds: string[] }
-  | { type: "download"; poolId: string; requestId: string; quote: Quote; contentIds: string[];
+  | { type: "download"; poolId: string | null; seatIndex: number; requestId: string; quote: Quote; contentIds: string[];
       prices: Record<string, Sats>; maxPayment: Sats; priceLimit: Sats; feeVersion: number }
   | { type: "drain"; poolId: string }
   | { type: "close"; poolId: string; committed: Sats }

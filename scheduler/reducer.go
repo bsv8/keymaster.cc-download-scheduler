@@ -300,7 +300,7 @@ func reduce(s *State, event Event) {
 		}
 		var request *Request
 		for _, candidate := range s.Requests {
-			if candidate.PoolID == pool.ID && candidate.CommandID == event.CommandID {
+			if candidate.PoolID != nil && *candidate.PoolID == pool.ID && candidate.CommandID == event.CommandID {
 				request = candidate
 				break
 			}
@@ -354,8 +354,11 @@ func reduce(s *State, event Event) {
 		if request.State != "pending" && request.State != "unresolved" {
 			fail("Delivery without outstanding purchase authorization")
 		}
-		pool := s.Pools[request.PoolID]
-		if pool.Funding == "closed" || pool.Funding == "failed" {
+		var pool *Pool
+		if request.PoolID != nil {
+			pool = s.Pools[*request.PoolID]
+		}
+		if pool != nil && (pool.Funding == "closed" || pool.Funding == "failed") {
 			fail("Delivery after pool settlement")
 		}
 		integer(event.StartedAt, 0)
@@ -395,18 +398,22 @@ func reduce(s *State, event Event) {
 		if sats(event.Paid).Cmp(expected) != 0 {
 			fail("Payment differs from authorization")
 		}
-		committed := sats(pool.Committed)
-		committed.Add(committed, expected)
-		if committed.Cmp(sats(pool.Amount)) > 0 {
-			fail("Pool overspend")
+		if pool != nil {
+			committed := sats(pool.Committed)
+			committed.Add(committed, expected)
+			if committed.Cmp(sats(pool.Amount)) > 0 {
+				fail("Pool overspend")
+			}
+			pool.Committed = committed.String()
+			pool.PurchasedBlocks += int64(acceptedBlocks)
 		}
-		pool.Committed = committed.String()
-		pool.PurchasedBlocks += int64(acceptedBlocks)
 		s.Spent = addSats(s.Spent, expected.String())
 		prefix := acceptedBlocks > 0 && len(event.Accepted) < len(request.ContentIDs) && slices.Equal(event.Accepted, request.ContentIDs[:len(event.Accepted)])
-		continuing := prefix && request.State == "pending" && pool.Funding == "open" && pool.Scheduling == "serving" && s.Intent == "run" && s.Failure == nil
+		continuing := prefix && request.State == "pending" && (pool == nil || (pool.Funding == "open" && pool.Scheduling == "serving")) && s.Intent == "run" && s.Failure == nil
 		request.State = "settled"
-		pool.RequestID = nil
+		if pool != nil {
+			pool.RequestID = nil
+		}
 		if continuing {
 			ids := append([]string{}, request.ContentIDs[len(event.Accepted):]...)
 			prices := map[string]Sats{}
@@ -414,16 +421,28 @@ func reduce(s *State, event Event) {
 				prices[id] = request.Prices[id]
 			}
 			id := nextID(s, "request")
-			s.Requests[id] = &Request{ID: id, PoolID: pool.ID, Quote: cloneQuote(request.Quote), ContentIDs: ids, Prices: prices, StartedAt: s.Now, LastProgressAt: s.Now, State: "planned"}
-			pool.RequestID = &id
+			next := &Request{ID: id, Quote: cloneQuote(request.Quote), ContentIDs: ids, Prices: prices, StartedAt: s.Now, LastProgressAt: s.Now, State: "planned"}
+			if pool != nil {
+				poolID := pool.ID
+				next.PoolID = &poolID
+				pool.RequestID = &id
+			} else {
+				next.SessionID = request.SessionID
+				next.SeatIndex = request.SeatIndex
+			}
+			s.Requests[id] = next
 		}
 		for _, id := range event.Accepted {
 			s.Completed[id] = "purchased"
-			if id == s.SeedHash {
+			if pool != nil && id == s.SeedHash {
 				pool.SeedPurchased = true
 			}
 		}
-		seller := s.Sellers[pool.SellerID]
+		sellerID := request.Quote.SellerID
+		if pool != nil {
+			sellerID = pool.SellerID
+		}
+		seller := s.Sellers[sellerID]
 		if len(event.Accepted) == 0 {
 			seller.Blacklisted = true
 			seller.FailureCount++
@@ -434,7 +453,7 @@ func reduce(s *State, event Event) {
 			seller.Measured = true
 			seller.LastAt = &event.EndedAt
 		}
-		if pool.Funding == "open" && pool.Scheduling != "draining" && pool.Scheduling != "retired" {
+		if pool != nil && pool.Funding == "open" && pool.Scheduling != "draining" && pool.Scheduling != "retired" {
 			pool.Scheduling = "serving"
 		}
 	case "request-rejected":
@@ -442,18 +461,25 @@ func reduce(s *State, event Event) {
 		if request == nil || (request.State != "pending" && request.State != "unresolved") {
 			break
 		}
-		pool := s.Pools[request.PoolID]
-		if !boolValue(event.SafeToRetry) {
+		var pool *Pool
+		if request.PoolID != nil {
+			pool = s.Pools[*request.PoolID]
+		}
+		if request.PoolID != nil && !boolValue(event.SafeToRetry) {
 			request.State = "unresolved"
-			pool.Funding = "problem"
-			pool.Scheduling = "retired"
+			if pool != nil {
+				pool.Funding = "problem"
+				pool.Scheduling = "retired"
+			}
 		} else {
 			request.State = "rejected"
-			pool.RequestID = nil
-			if pool.Scheduling != "retired" {
-				pool.Scheduling = "draining"
-				reason := "request-rejected"
-				pool.DrainReason = &reason
+			if pool != nil {
+				pool.RequestID = nil
+				if pool.Scheduling != "retired" {
+					pool.Scheduling = "draining"
+					reason := "request-rejected"
+					pool.DrainReason = &reason
+				}
 			}
 		}
 	case "closed":
